@@ -30,6 +30,12 @@ which would fork history rather than share it. If the profile already
 accumulated its own history, it is merged into ``~/.claude`` first so nothing
 disappears from ``--resume``.
 
+Single-session transfer (``--xfer``, opt-in): links just the conversation
+named by ``--resume <id>`` — its ``.jsonl``, the sibling subagent/tool-result
+directory, and ``file-history/<id>`` — from ``~/.claude`` or another account's
+profile into the one being launched. A symlink, so both accounts see one
+transcript. Resume it from one account at a time.
+
 This module must not import ``switcher`` (switcher imports us for the
 session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
 """
@@ -526,6 +532,218 @@ def _probe_env(session_dir: Path) -> dict[str, str]:
     return env
 
 
+def _resume_session_id(claude_args: list[str]) -> str:
+    """Session id from ``--resume <id>``, ``--resume=<id>``, or ``-r <id>``.
+
+    ``--resume`` with no id opens Claude's picker, which has nothing to link.
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(claude_args):
+        arg = claude_args[index]
+        sid: str | None = None
+        if arg in ("--resume", "-r"):
+            nxt = claude_args[index + 1] if index + 1 < len(claude_args) else None
+            if nxt is None or nxt.startswith("-"):
+                raise SessionError(
+                    "--xfer needs the session id: "
+                    "cswap run <account> --xfer -- --resume <session-id>"
+                )
+            sid = nxt
+            index += 2
+        elif arg.startswith("--resume=") or arg.startswith("-r="):
+            sid = arg.split("=", 1)[1]
+            index += 1
+            if not sid:
+                raise SessionError(
+                    "--xfer needs the session id: "
+                    "cswap run <account> --xfer -- --resume <session-id>"
+                )
+        else:
+            index += 1
+            continue
+        if sid in {".", ".."} or any(ch in sid for ch in "/\\\x00*?[]"):
+            raise SessionError(f"Refusing session id {sid!r}.")
+        found.append(sid)
+    if not found:
+        raise SessionError(
+            "--xfer needs the session id: "
+            "cswap run <account> --xfer -- --resume <session-id>"
+        )
+    if len(set(found)) > 1:
+        raise SessionError("--xfer saw more than one --resume session id.")
+    return found[0]
+
+
+def _xfer_search_homes(sessions_dir: Path, target_home: Path) -> list[Path]:
+    """Claude config homes that might hold the transcript, excluding the target."""
+    try:
+        target = target_home.resolve()
+    except OSError:
+        target = target_home
+    homes: list[Path] = []
+    default = Path.home() / ".claude"
+    if default.exists():
+        try:
+            same = default.resolve() == target
+        except OSError:
+            same = False
+        if not same:
+            homes.append(default)
+    if sessions_dir.is_dir():
+        for entry in sorted(sessions_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            try:
+                if entry.resolve() == target:
+                    continue
+            except OSError:
+                continue
+            homes.append(entry)
+    return homes
+
+
+def _real_transcripts(home: Path, sid: str) -> list[Path]:
+    """Real ``<id>.jsonl`` files under ``home/projects/<project>/``.
+
+    Symlinks are skipped here so a previous ``--xfer`` is not a second copy.
+    A symlinked ``projects/`` (``--share-history``) is not searched: that tree
+    belongs to the home it points at.
+    """
+    projects = home / "projects"
+    if not projects.is_dir() or projects.is_symlink():
+        return []
+    found: list[Path] = []
+    for path in projects.glob(f"*/{sid}.jsonl"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        found.append(path)
+    return found
+
+
+def _path_inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _symlink_exact(src: Path, dest: Path) -> bool:
+    """Point ``dest`` at ``src``. True when a new link was created.
+
+    An existing link to the same file is left alone. A real file, or a link
+    that points somewhere else, is an error — ``--xfer`` does not overwrite.
+    """
+    try:
+        src_real = src.resolve(strict=True)
+    except OSError as exc:
+        raise SessionError(f"Session file {src} is not readable.") from exc
+    if dest.is_symlink():
+        try:
+            current = dest.resolve(strict=True)
+        except OSError as exc:
+            raise SessionError(
+                f"{dest} is a broken symlink ({dest.readlink()})."
+            ) from exc
+        if current == src_real:
+            return False
+        raise SessionError(
+            f"{dest} already points at {dest.readlink()}, not {src_real}."
+        )
+    if dest.exists():
+        raise SessionError(
+            f"{dest} already exists. --xfer will not replace a real file."
+        )
+    dest.symlink_to(src_real, target_is_directory=src_real.is_dir())
+    return True
+
+
+def _locate_xfer_source(
+    target_home: Path,
+    claude_args: list[str],
+    search_homes: list[Path],
+) -> Path | None:
+    """Transcript to link into ``target_home``, or None if it is already visible.
+
+    Raises :class:`SessionError` when ``--resume`` has no id, the id is
+    ambiguous, or no transcript exists. Does not write anything.
+    """
+    sid = _resume_session_id(claude_args)
+    copies: list[Path] = []
+    for home in search_homes:
+        copies.extend(_real_transcripts(home, sid))
+    # Same transcript reachable through two homes (a bind mount, a second
+    # real copy). One file is fine; two different files is ambiguous.
+    unique: dict[Path, Path] = {}
+    for path in copies:
+        try:
+            unique.setdefault(path.resolve(strict=True), path)
+        except OSError as exc:
+            raise SessionError(f"Session file {path} is not readable.") from exc
+    outside = {
+        real: path
+        for real, path in unique.items()
+        if not _path_inside(real, target_home)
+    }
+    projects = target_home / "projects"
+    if not outside:
+        if _real_transcripts(target_home, sid) or (
+            projects.is_dir() and any(projects.glob(f"*/{sid}.jsonl"))
+        ):
+            return None
+        raise SessionError(
+            f"No transcript for {sid} under ~/.claude or another "
+            "account's cswap profile."
+        )
+    if len(outside) > 1:
+        listed = ", ".join(str(path) for path in outside.values())
+        raise SessionError(
+            f"Session {sid} exists as more than one transcript: {listed}."
+        )
+    src_jsonl = next(iter(outside.values()))
+    if projects.is_symlink():
+        if _path_inside(src_jsonl, projects):
+            return None
+        raise SessionError(
+            "--xfer cannot add one session while projects/ is shared with "
+            "--share-history. Re-run without --share-history."
+        )
+    return src_jsonl
+
+
+def xfer_resume_session(
+    target_home: Path,
+    claude_args: list[str],
+    search_homes: list[Path],
+) -> None:
+    """Link one ``--resume`` conversation into ``target_home``.
+
+    Links the transcript, its sibling directory (subagents and tool results),
+    and ``file-history/<id>`` when that directory exists. Already-correct
+    links are left in place. Prints one line when a new link is created.
+    """
+    src_jsonl = _locate_xfer_source(target_home, claude_args, search_homes)
+    if src_jsonl is None:
+        return
+    sid = src_jsonl.name[: -len(".jsonl")]
+    project = src_jsonl.parent.name
+    projects = target_home / "projects"
+    dest_dir = projects / project
+    _mkdir_private(dest_dir)
+    created = _symlink_exact(src_jsonl, dest_dir / f"{sid}.jsonl")
+    sibling = src_jsonl.parent / sid
+    if sibling.exists() or sibling.is_symlink():
+        created = _symlink_exact(sibling, dest_dir / sid) or created
+    src_home = src_jsonl.parents[2]
+    history = src_home / "file-history" / sid
+    if history.exists() or history.is_symlink():
+        _mkdir_private(target_home / "file-history")
+        created = _symlink_exact(history, target_home / "file-history" / sid) or created
+    if created:
+        print(dimmed(f"Linked session {sid} into this profile ({project})."))
+
+
 class SessionManager:
     """Bootstraps per-account session profiles and launches Claude into them."""
 
@@ -543,6 +761,7 @@ class SessionManager:
         share: bool = True,
         share_history: bool = False,
         require_session: bool = False,
+        xfer: bool = False,
     ) -> NoReturn:
         """Launch Claude Code as the given account in the current terminal.
 
@@ -594,6 +813,8 @@ class SessionManager:
                         "Switch the default login to another account first, "
                         "or run `claude` directly."
                     )
+                if xfer:
+                    self._xfer_resume(Path.home() / ".claude", claude_args)
                 print(
                     dimmed(
                         f"Account-{account_num} ({email}) is already the active "
@@ -609,9 +830,20 @@ class SessionManager:
                 f"override the selected account inside Claude Code."
             )
 
+        # Reject a missing or unknown session before setup_session refreshes
+        # credentials. Linking still happens after setup, once share-history
+        # has decided whether projects/ is a real directory.
+        if xfer:
+            predicted = session_dir_for(
+                self.switcher.backup_dir, account_num, email
+            )
+            self._xfer_preflight(predicted, claude_args)
+
         session_dir, account_num, email = self.setup_session(
             identifier, share, share_history
         )
+        if xfer:
+            self._xfer_resume(session_dir, claude_args)
 
         print(
             f"{accent('Launching')} Account-{account_num} ({email}) "
@@ -622,6 +854,32 @@ class SessionManager:
         }
         env["CLAUDE_CONFIG_DIR"] = str(session_dir)
         self._exec(claude_bin, claude_args, env=env)
+
+    def _xfer_homes(self, target_home: Path) -> list[Path]:
+        return _xfer_search_homes(self.sessions_dir, target_home)
+
+    def _reject_xfer_on_windows(self) -> None:
+        if self.switcher.platform == Platform.WINDOWS:
+            raise SessionError(
+                "--xfer is not supported on Windows yet: it shares one "
+                "transcript by symlink, and a copy would fork the session."
+            )
+
+    def _xfer_preflight(self, target_home: Path, claude_args: list[str]) -> None:
+        """Fail before credential refresh when the session cannot be linked."""
+        self._reject_xfer_on_windows()
+        _locate_xfer_source(
+            target_home, claude_args, self._xfer_homes(target_home)
+        )
+
+    def _xfer_resume(self, target_home: Path, claude_args: list[str]) -> None:
+        """Link the ``--resume`` session into ``target_home`` before launch."""
+        self._reject_xfer_on_windows()
+        xfer_resume_session(
+            target_home,
+            claude_args,
+            self._xfer_homes(target_home),
+        )
 
     def exec_default(self, claude_args: list[str]) -> NoReturn:
         """Launch plain Claude Code with the current default login.

@@ -9,7 +9,7 @@ import os
 import sys
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.printer import (
     accent,
@@ -135,6 +135,7 @@ Examples:
   cswap run 2 --share-history
   cswap run 2 --require-session
   cswap run 2 -- --resume
+  cswap run 1 --xfer -- --resume <session-id>
         """,
     )
     parser.add_argument(
@@ -175,6 +176,17 @@ Examples:
         ),
     )
     parser.add_argument(
+        "--xfer",
+        action="store_true",
+        help=(
+            "Link the single session named by '--resume <id>' (after --) "
+            "from ~/.claude or another account's profile into this run's "
+            "profile, then launch. Symlink, not a copy: both accounts see "
+            "one transcript, so resume it from one account at a time. "
+            "Requires an explicit session id."
+        ),
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging",
@@ -196,6 +208,7 @@ Examples:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                xfer=args.xfer,
             )
             return  # only reachable in tests where exec/exit is mocked
 
@@ -208,8 +221,14 @@ Examples:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                xfer=args.xfer,
             )
             return  # only reachable in tests
+        if args.xfer:
+            raise SessionError(
+                "--xfer needs an account: "
+                "cswap run 1 --xfer -- --resume <session-id>"
+            )
         if email is not None:
             warning(
                 f"Mapped account {email} no longer exists — "
@@ -1082,6 +1101,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s add --slot 3                      # add to a specific slot
   %(prog)s add-token sk-ant-oat01-... --email me@example.com
   %(prog)s run 2 -- --resume                 # forward args after '--' to claude
+  %(prog)s run 1 --xfer -- --resume <id>    # link that one session into account 1, then resume it
   %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
   %(prog)s config set autoswitch.threshold 80
 

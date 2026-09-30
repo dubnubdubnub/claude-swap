@@ -1346,6 +1346,45 @@ class TestRun:
         )
         assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
 
+    def test_xfer_missing_id_skips_setup(self, manager, capture_exec, monkeypatch):
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "setup_session",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("setup")),
+        )
+        with pytest.raises(SessionError, match="session id"):
+            manager.run("2", [], xfer=True)
+
+    def test_xfer_rejected_on_windows(self, manager, capture_exec):
+        manager.switcher.platform = Platform.WINDOWS
+        with pytest.raises(SessionError, match="Windows"):
+            manager.run("2", ["--resume", "abc"], xfer=True)
+
+    def test_xfer_preflight_precedes_setup(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates, monkeypatch
+    ):
+        order = []
+        real_setup = session_mod.SessionManager.setup_session
+
+        def setup(self, *args, **kwargs):
+            order.append("setup")
+            return real_setup(self, *args, **kwargs)
+
+        monkeypatch.setattr(session_mod.SessionManager, "setup_session", setup)
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_xfer_preflight",
+            lambda self, *_a, **_k: order.append("preflight"),
+        )
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_xfer_resume",
+            lambda self, *_a, **_k: order.append("xfer"),
+        )
+        with pytest.raises(_ExecCalled):
+            manager.run("2", ["--resume", "abc"], xfer=True)
+        assert order == ["preflight", "setup", "xfer"]
+
     def test_preset_config_dir_disables_fast_path(
         self,
         manager,
@@ -2861,3 +2900,88 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         assert "the successor is stashed" not in msg, (
             "promised a stash that never happened"
         )
+
+
+class TestXferResumeSession:
+    """`--xfer` links one transcript into the target profile."""
+
+    SID = "31e8e1f1-99a4-44f0-88c7-96dff69c13fb"
+
+    def _tree(self, root: Path, name: str) -> tuple[Path, Path]:
+        home = root / name
+        proj = home / "projects" / "-repo"
+        proj.mkdir(parents=True)
+        return home, proj
+
+    def test_links_transcript_sibling_and_file_history(self, tmp_path, capsys):
+        src, proj = self._tree(tmp_path, "src")
+        jsonl = proj / f"{self.SID}.jsonl"
+        jsonl.write_text("{}\n")
+        sibling = proj / self.SID
+        (sibling / "subagents").mkdir(parents=True)
+        history = src / "file-history" / self.SID
+        history.mkdir(parents=True)
+        target = tmp_path / "acct"
+        (target / "projects").mkdir(parents=True)
+
+        session_mod.xfer_resume_session(target, ["--resume", self.SID], [src])
+
+        dest = target / "projects" / "-repo"
+        assert (dest / f"{self.SID}.jsonl").resolve() == jsonl.resolve()
+        assert (dest / self.SID).resolve() == sibling.resolve()
+        assert (target / "file-history" / self.SID).resolve() == history.resolve()
+        assert "Linked session" in capsys.readouterr().out
+        # A second call leaves the links in place.
+        session_mod.xfer_resume_session(target, ["--resume", self.SID], [src])
+        assert (dest / f"{self.SID}.jsonl").is_symlink()
+
+    def test_missing_transcript(self, tmp_path):
+        src, _proj = self._tree(tmp_path, "src")
+        target = tmp_path / "acct"
+        (target / "projects").mkdir(parents=True)
+        with pytest.raises(SessionError, match="No transcript"):
+            session_mod.xfer_resume_session(target, ["-r", self.SID], [src])
+
+    def test_refuses_to_replace_a_real_file(self, tmp_path):
+        src, proj = self._tree(tmp_path, "src")
+        (proj / f"{self.SID}.jsonl").write_text("src\n")
+        target = tmp_path / "acct"
+        dest = target / "projects" / "-repo"
+        dest.mkdir(parents=True)
+        (dest / f"{self.SID}.jsonl").write_text("local\n")
+        with pytest.raises(SessionError, match="will not replace"):
+            session_mod.xfer_resume_session(target, ["--resume", self.SID], [src])
+
+    def test_already_only_in_target(self, tmp_path):
+        target, proj = self._tree(tmp_path, "acct")
+        (proj / f"{self.SID}.jsonl").write_text("{}\n")
+        other, _proj = self._tree(tmp_path, "empty")
+        session_mod.xfer_resume_session(target, [f"--resume={self.SID}"], [other])
+
+    def test_share_history_blocks_a_foreign_session(self, tmp_path):
+        shared = tmp_path / "shared-projects"
+        shared.mkdir()
+        src, proj = self._tree(tmp_path, "src")
+        (proj / f"{self.SID}.jsonl").write_text("{}\n")
+        target = tmp_path / "acct"
+        target.mkdir()
+        (target / "projects").symlink_to(shared)
+        with pytest.raises(SessionError, match="share-history"):
+            session_mod.xfer_resume_session(target, ["--resume", self.SID], [src])
+
+    def test_two_real_copies(self, tmp_path):
+        homes = []
+        for name in ("a", "b"):
+            home, proj = self._tree(tmp_path, name)
+            (proj / f"{self.SID}.jsonl").write_text(name + "\n")
+            homes.append(home)
+        target = tmp_path / "acct"
+        (target / "projects").mkdir(parents=True)
+        with pytest.raises(SessionError, match="more than one"):
+            session_mod.xfer_resume_session(target, ["--resume", self.SID], homes)
+
+    def test_resume_without_id(self):
+        with pytest.raises(SessionError, match="session id"):
+            session_mod._resume_session_id(["--resume"])
+        with pytest.raises(SessionError, match="session id"):
+            session_mod._resume_session_id([])
