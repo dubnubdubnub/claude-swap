@@ -99,3 +99,58 @@ def replace_with_retry(
                 raise
             time.sleep(delay)
             delay = min(delay * 2, 0.25)
+
+
+def write_private_atomic(
+    path: os.PathLike | str,
+    data: bytes,
+    *,
+    follow_symlink: bool = False,
+    prefix: str = ".tmp-",
+) -> None:
+    """Write ``data`` to ``path`` as mode 0600, atomically and durably.
+
+    The temp file is created by ``mkstemp`` in the destination directory, so
+    it is 0600 from its first byte (never world-readable), lives on the same
+    filesystem, and has a unique name (two writers cannot share a temp).
+    File and directory are fsynced so a crash leaves either the old or the
+    new bytes, never a truncated file. ``follow_symlink`` writes the link's
+    target instead of replacing the link.
+    """
+    import tempfile
+
+    target = Path(path)
+    if follow_symlink and target.is_symlink():
+        target = Path(os.path.realpath(target))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=prefix, suffix=".tmp")
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        if sys.platform != "win32":
+            os.chmod(tmp_path, 0o600)
+        replace_with_retry(tmp_path, target)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    if sys.platform != "win32":
+        try:
+            dir_fd = os.open(str(target.parent), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
