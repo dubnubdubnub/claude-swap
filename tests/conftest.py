@@ -515,6 +515,10 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    # Peer usage reads these even when HOME is isolated. Drop them so a
+    # developer shell cannot point a test at the real Grok or Codex login.
+    monkeypatch.delenv("GROK_HOME", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     if "temp_home" in request.fixturenames:
         return  # temp_home provides its own isolated home
     if "tmp_keychain" in request.fixturenames:
