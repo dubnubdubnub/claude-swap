@@ -29,6 +29,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_swap import pace
+from claude_swap.codex_accounts import open_store
+from claude_swap.codex_ui import (
+    codex_slot_number,
+    remove_codex_slot,
+    set_codex_disabled,
+    switch_codex_slot,
+)
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.printer import warning
 from claude_swap.switcher import SENTINEL_NOTES
@@ -430,7 +437,9 @@ def _adapt_snapshot(snap) -> dict:
                 acc.alias, acc.disabled, acc.usage.fetched_at,
             )
         )
-        if acc.is_active:
+        if acc.is_active and (
+            active_email is None or getattr(acc, "kind", "") != "codex"
+        ):
             active_email, active_usage, active_alias = acc.email, display, acc.alias
     return {
         "accounts": accounts,
@@ -903,8 +912,21 @@ def run(switcher) -> int:
                 "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
             )
 
+        def _codex_store(self):
+            return open_store(self.switcher.backup_dir)
+
         def _make_switch_to(self, num):
             def cb(_sender):
+                slot = codex_slot_number(str(num))
+                if slot is not None:
+                    if self._guard(lambda: switch_codex_slot(self._codex_store(), slot)):
+                        rumps.notification(
+                            "claude-swap",
+                            "Codex account switched",
+                            "Restart Codex to use the new login.",
+                        )
+                        self.refresh_async()
+                    return
                 if self._guard(lambda: self.switcher.switch_to(str(num))):
                     self._notify_switched()
                     self.refresh_async()
@@ -925,7 +947,13 @@ def run(switcher) -> int:
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
-                    if self._guard(lambda: self.switcher.remove_account(str(num), assume_yes=True)):
+                    slot = codex_slot_number(str(num))
+                    action = (
+                        (lambda: remove_codex_slot(self._codex_store(), slot))
+                        if slot is not None
+                        else (lambda: self.switcher.remove_account(str(num), assume_yes=True))
+                    )
+                    if self._guard(action):
                         self.refresh_async()
             return cb
 
@@ -933,9 +961,13 @@ def run(switcher) -> int:
             # `disabled` is this row's current state; selecting it flips it.
             target = not disabled
             def cb(_sender):
-                if self._guard(
-                    lambda: self.switcher.set_account_disabled(str(num), target)
-                ):
+                slot = codex_slot_number(str(num))
+                action = (
+                    (lambda: set_codex_disabled(self._codex_store(), slot, target))
+                    if slot is not None
+                    else (lambda: self.switcher.set_account_disabled(str(num), target))
+                )
+                if self._guard(action):
                     self.refresh_async()
             return cb
 

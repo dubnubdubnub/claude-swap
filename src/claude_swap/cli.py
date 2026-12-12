@@ -611,8 +611,10 @@ def _auto_command(argv: list[str]) -> None:
         prog="cswap auto",
         description=(
             "Automatically switch accounts when the active one nears its "
-            "5h/7d rate limit. Runs a foreground polling loop; use --once "
-            "for a single tick (cron-friendly)."
+            "5h/7d rate limit. Claude switches immediately. Saved Codex "
+            "logins (`cswap codex add`) switch too; a switch only waits while "
+            "a Codex process on the live CODEX_HOME may be mid token refresh. "
+            "Runs a foreground polling loop; use --once for a single tick."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -629,6 +631,11 @@ Examples:
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
+
+Codex uses the same threshold, cooldown, and strategy. Save each login
+with `cswap codex add` (never `codex logout` — that revokes the token).
+Codex processes on other CODEX_HOMEs are ignored. Ones on the live home
+keep the old login until their next token refresh; restart them.
 
 Defaults live in settings.json in the backup root; flags override them.
         """,
@@ -738,17 +745,39 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        from claude_swap.codex_accounts import open_store
+        from claude_swap.codex_auto import CodexAutoEngine, combine_outcomes
+
+        codex_engine = CodexAutoEngine(
+            open_store(switcher.backup_dir),
+            settings,
+            jsonl_emit if args.json else human_emit,
+            dry_run=args.dry_run,
+        )
+
         if args.once:
-            sys.exit(engine.tick().value)
+            claude_outcome = engine.tick()
+            codex_outcome = codex_engine.tick()
+            sys.exit(combine_outcomes(claude_outcome, codex_outcome).value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
+        # The Codex tick rides along. With no saved Codex accounts it is
+        # silent and does not change how long Claude waits between polls.
+        # Installed only on the real engine. Tests that stub the engine
+        # keep a Claude-only loop and never see this hook.
+        if hasattr(engine, "set_companion_tick"):
+            engine.set_companion_tick(
+                codex_engine.tick,
+                shorten_sleep=lambda: bool(codex_engine.store.slots()),
+            )
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
         if not args.json:
             print(
                 dimmed(
                     f"Auto-switch running: threshold {settings.threshold:.0f}%, "
                     f"every {settings.interval_seconds:.0f}s"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    f"{' (dry-run)' if args.dry_run else ''} "
+                    "— Claude and Codex — Ctrl-C to stop"
                 )
             )
         sys.exit(engine.run_loop())
@@ -1017,6 +1046,11 @@ def main() -> None:
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
         return  # only reachable in tests where sys.exit is mocked
+    if argv and argv[0] == "codex":
+        from claude_swap.codex_cli import codex_command
+
+        codex_command(argv[1:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "config":
         _config_command(sys.argv[2:])
         return
@@ -1076,7 +1110,8 @@ Commands:
   %(prog)s alias                      list all aliases
   %(prog)s swap <a> <b>               exchange two accounts' slot numbers
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
-  %(prog)s auto                       auto-switch when nearing rate limits
+  %(prog)s auto                       auto-switch Claude and Codex near rate limits
+  %(prog)s codex                      save and switch Codex CLI logins
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts

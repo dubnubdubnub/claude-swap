@@ -140,6 +140,9 @@ class AccountSnapshot:
     usage: UsageEntry
     alias: str = ""
     disabled: bool = False  # held out of auto-rotation (still a valid explicit target)
+    # Grok, Codex, Antigravity, and pi rows on the watch screen. Drawn with the
+    # Claude cards, never a switch target.
+    watched_only: bool = False
 
     @property
     def display_tag(self) -> str:

@@ -668,6 +668,11 @@ class AutoSwitchEngine:
         # Cuts the current inter-tick sleep short (a session threshold change
         # from the TUI should show a fresh decision now, not next interval).
         self._wake = threading.Event()
+        # Optional second ticker (Codex) run after each Claude tick. Absent
+        # unless `cswap auto` installs one, so the menu bar and tests keep
+        # the Claude-only loop.
+        self._companion_tick: Callable[[], None] | None = None
+        self._companion_shorten: Callable[[], bool] | None = None
         self._unhealthy_ticks = 0
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
@@ -2334,6 +2339,22 @@ class AutoSwitchEngine:
         except Exception:
             return delay
 
+    def set_companion_tick(
+        self,
+        tick: Callable[[], None],
+        *,
+        shorten_sleep: Callable[[], bool] | None = None,
+    ) -> None:
+        """Run ``tick`` after every Claude tick.
+
+        ``shorten_sleep`` returning true caps the inter-tick sleep at
+        ``interval_seconds``. Used so a managed Codex roster is not stuck
+        behind a long Claude exhausted-sleep, while a machine with no Codex
+        slots keeps the Claude cadence unchanged.
+        """
+        self._companion_tick = tick
+        self._companion_shorten = shorten_sleep
+
     def run_loop(self) -> int:
         """Tick forever (until :meth:`stop`); a failing tick never kills it."""
         while True:
@@ -2350,7 +2371,18 @@ class AutoSwitchEngine:
                     ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
                 )
                 outcome = TickOutcome.ERROR
+            if self._companion_tick is not None:
+                try:
+                    self._companion_tick()
+                except Exception:
+                    _logger.exception("companion auto tick failed")
             delay = self._next_delay(outcome)
+            if self._companion_shorten is not None:
+                try:
+                    if self._companion_shorten():
+                        delay = min(delay, self.settings.interval_seconds)
+                except Exception:
+                    _logger.exception("companion cadence check failed")
             if delay > self.settings.interval_seconds * 1.5:
                 until = datetime.now(timezone.utc) + timedelta(seconds=delay)
                 self._emit(

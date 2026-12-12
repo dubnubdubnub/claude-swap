@@ -82,7 +82,7 @@ Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy bes
 
 ### Automatic switching
 
-Let claude-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
+Let claude-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working. The same loop switches saved Codex logins, with Codex running or not:
 
 ```bash
 cswap auto                     # foreground loop, polls every 60s
@@ -113,6 +113,8 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 ```
 
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](#configuration)).
+
+**Codex.** `cswap codex add` saves the ChatGPT login in `~/.codex/auth.json` (or `CODEX_HOME`). Log the next account in without `codex logout` — that revokes the refresh token — via `cswap codex login`. If a `codex` process uses the live `CODEX_HOME` (the app-server daemon usually does), that login uses a temporary `CODEX_HOME` and the new auth file is stored as a slot; the live auth file stays put. Otherwise login saves the current account, deletes only that local auth file, and runs `codex login` so the new account becomes the live one. Slots are keyed by workspace and user, so two people in one ChatGPT workspace get two slots. `cswap auto` uses the same threshold for those slots. Every pass (and `cswap codex status`) copies the live file back onto its slot, never over a newer saved copy, and if a running Codex wrote the previous account back after a switch, that refresh is saved to its own slot and the selected login is put back. Codex processes with their own `CODEX_HOME` are ignored. Ones on the live home do not block a switch; a switch only waits while one of them may be refreshing its token (access token within 10 minutes of expiry), and writes hold Codex's own `auth.lock`. Those processes keep the old login in memory and ask you to sign in at their next refresh, so restart Codex (and the Codex app) after a switch. `cswap codex run` applies one tick and then execs `codex`.
 
 </details>
 
@@ -167,6 +169,8 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
+The monitor also lists Grok, Codex, Antigravity, and pi logins it finds on this machine (`~/.grok`, `~/.codex`, `~/.gemini/antigravity-cli`, `~/.pi/agent`, and the `~/.grok-*` / `~/.codex-*` / `~/.gemini-*` / `~/.pi-*` profiles, or `GROK_HOME` / `CODEX_HOME` / `ANTIGRAVITY_GEMINI_DIR` / `PI_CODING_AGENT_DIR`). Those rows show that CLI's own quota. Grok, Antigravity, and pi stay out of switching. Saved Codex accounts are listed with Claude as `c1`, `c2`, … in the monitor, the switch list, and the menu bar. Enter switches one (see the Codex rules above); restart Codex afterward. A Codex login that is only on disk and not saved stays display-only. [`cswap auto`](#automatic-switching) uses the same rows. A Grok login that still has a refresh token is renewed about five minutes before the access token expires, and the new token is written back to that auth file under a lock, atomically and 0600, unless another writer already rotated it. A Grok team login also shows the monthly API allowance when billing reports one. Antigravity quota comes from `agy usage`. The default home is the keychain login. Each `~/.gemini-*` profile is a separate file login (`agy --gemini_dir` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`); the row does not read or write the keychain. The pi row reads pi's own `google-ai-ultra` sign-in and asks Google's `RetrieveUserQuota` endpoint for the same quota the Google clients show; an expired token is refreshed through a short `node` helper (Google binds the credential to a DPoP key) and written back to pi's `auth.json`. A sign-in that predates the quota scope answers 403 and the row says to run `/login` in pi again.
+
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
 ### Refresh expired tokens
@@ -183,7 +187,11 @@ This will update the stored credentials without creating a duplicate.
 
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
-cswap auto                      # Auto-switch when nearing rate limits (see above)
+cswap auto                      # Auto-switch Claude and Codex when nearing rate limits
+cswap codex add                 # Save the current Codex login into the auto rotation
+cswap codex list                # Saved Codex accounts and their last known 5h/7d usage
+cswap codex switch <slot>       # Make a saved Codex account the live login
+cswap codex login               # Add another Codex account; a running Codex keeps its auth file
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics

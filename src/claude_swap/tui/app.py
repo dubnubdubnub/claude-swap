@@ -19,6 +19,15 @@ from textual.worker import WorkerState
 
 from claude_swap import printer
 from claude_swap.models import AccountsSnapshot
+from claude_swap.codex_accounts import open_store
+from claude_swap.codex_ui import (
+    codex_slot_number,
+    omit_saved_codex_peers,
+    remove_codex_slot,
+    set_codex_disabled,
+    switch_codex_slot,
+)
+from claude_swap.peer_usage import PeerUsageSource
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import load_settings, load_ui_settings, set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -62,6 +71,7 @@ class CswapApp(App):
         self._start = start  # "dashboard" | "watch" (`cswap watch`)
         self._detected = detected  # terminal background sensed pre-driver, or None
         self.source = SnapshotSource(switcher)
+        self.peers = PeerUsageSource()
         self._store_only = False
         self._full_next = False
         self._normal_refreshing = False
@@ -153,6 +163,11 @@ class CswapApp(App):
         self, generation: int, lane: str, full: bool, store_only: bool
     ) -> None:
         snap = self.source.take(full=full, store_only=store_only)
+        # Grok, Codex, and Antigravity are not in the Claude usage store. Poll
+        # them here, on the same worker, and append the rows the watch screen draws.
+        peers = omit_saved_codex_peers(self.peers.take(full=full), snap.accounts)
+        if peers:
+            snap = replace(snap, accounts=snap.accounts + peers)
         self.call_from_thread(self._apply_snapshot, generation, lane, snap)
 
     def _apply_snapshot(
@@ -271,7 +286,8 @@ class CswapApp(App):
             if payload.get("switched"):
                 to = payload.get("to") or {}
                 target = to.get("email") or f"account {to.get('number')}"
-                self.notify(f"Switched to {target}", title="Switch")
+                note = str(payload.get("note") or "")
+                self.notify(f"Switched to {target}{note}", title="Switch")
             else:
                 reason = str(payload.get("reason") or "no switch performed")
                 self.notify(reason, title="No switch", severity="warning")
@@ -284,6 +300,26 @@ class CswapApp(App):
     # -- account operations ----------------------------------------------------
 
     def do_switch(self, number: str) -> None:
+        snap = self.snapshot
+        acc = next(
+            (a for a in (snap.accounts if snap else ()) if a.number == number),
+            None,
+        )
+        if acc is not None and acc.watched_only:
+            self.notify(
+                "Usage only. Switching still moves Claude and saved Codex accounts.",
+                title="Watch",
+                severity="warning",
+            )
+            return
+        slot = codex_slot_number(number)
+        if slot is not None:
+            store = open_store(self.switcher.backup_dir)
+            self._start_action(
+                f"Switch to Codex account {number}",
+                partial(switch_codex_slot, store, slot),
+            )
+            return
         self._start_action(
             f"Switch to account {number}",
             partial(self.switcher.switch_to, number, json_output=True),
@@ -306,10 +342,13 @@ class CswapApp(App):
             return
         target = not acc.disabled
         verb = "Disable" if target else "Enable"
-        self._start_action(
-            f"{verb} account {number}",
-            partial(self.switcher.set_account_disabled, number, target),
-        )
+        slot = codex_slot_number(number)
+        if slot is not None:
+            store = open_store(self.switcher.backup_dir)
+            action = partial(set_codex_disabled, store, slot, target)
+        else:
+            action = partial(self.switcher.set_account_disabled, number, target)
+        self._start_action(f"{verb} account {number}", action)
 
     def confirm_remove(self, number: str, email: str) -> None:
         self.push_screen(
@@ -324,10 +363,13 @@ class CswapApp(App):
 
     def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
         if confirmed:
-            self._start_action(
-                f"Remove account {number}",
-                partial(self.switcher.remove_account, number, assume_yes=True),
-            )
+            slot = codex_slot_number(number)
+            if slot is not None:
+                store = open_store(self.switcher.backup_dir)
+                action = partial(remove_codex_slot, store, slot)
+            else:
+                action = partial(self.switcher.remove_account, number, assume_yes=True)
+            self._start_action(f"Remove account {number}", action)
 
     def action_add_current(self) -> None:
         self.push_screen(

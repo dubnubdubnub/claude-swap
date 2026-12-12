@@ -100,6 +100,7 @@ class DashboardScreen(Screen):
                 f"remove:{acc.number}",
             )
             for acc in (snap.accounts if snap else ())
+            if not acc.watched_only
         ]
         entries.append(_BACK)
         return entries
@@ -110,6 +111,8 @@ class DashboardScreen(Screen):
         snap = self.app.snapshot
         entries: MenuEntries = []
         for acc in (snap.accounts if snap else ()):
+            if acc.watched_only:
+                continue
             name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
             action = "→ enable" if acc.disabled else "→ disable"
             state = "  (disabled)" if acc.disabled else ""
@@ -234,44 +237,57 @@ class AccountListScreen(Screen):
     def on_mount(self) -> None:
         self.watch(self.app, "snapshot", self._on_snapshot)
 
+    def _listed_accounts(self, snap: AccountsSnapshot) -> tuple:
+        """Rows this screen draws. The watch screen keeps Grok, Codex, and Antigravity."""
+        return snap.accounts
+
     async def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:
         if snap is None:
             return
+        listed = self._listed_accounts(snap)
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts]
+        numbers = [acc.number for acc in listed]
         if numbers != self._numbers:
             first_build = not self._numbers
             previous = listview.index
             await listview.clear()
-            await listview.extend(AccountItem(acc) for acc in snap.accounts)
+            await listview.extend(AccountItem(acc) for acc in listed)
             self._numbers = numbers
             listview.index = (
-                self._index_after_build(snap, first_build, previous)
+                self._index_after_build(
+                    listed, first_build, previous, snap.active_number
+                )
                 if numbers
                 else None
             )
         else:
-            for item, acc in zip(listview.query(AccountItem), snap.accounts):
+            for item, acc in zip(listview.query(AccountItem), listed):
                 item.set_account(acc)
         self._flash_updated(snap, listview)
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self,
+        accounts: tuple,
+        first_build: bool,
+        previous: int | None,
+        active: str | None,
     ) -> int | None:
         """Where the cursor lands after the list is (re)built."""
         if first_build:
-            return self._active_index(snap)
-        return min(previous or 0, len(snap.accounts) - 1)
+            return self._active_index(accounts, active)
+        return min(previous or 0, len(accounts) - 1)
 
-    def _active_index(self, snap: AccountsSnapshot) -> int:
+    def _active_index(self, accounts: tuple, active: str | None) -> int:
         return next(
-            (
-                i
-                for i, acc in enumerate(snap.accounts)
-                if acc.number == snap.active_number
-            ),
+            (i for i, acc in enumerate(accounts) if acc.number == active),
             0,
         )
+
+    def _account(self, number: str):
+        snap = self.app.snapshot
+        if snap is None:
+            return None
+        return next((acc for acc in snap.accounts if acc.number == number), None)
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
@@ -296,7 +312,13 @@ class AccountListScreen(Screen):
 
 
 class SwitchScreen(AccountListScreen):
-    """All accounts, full-size and alive: arrows pick, Enter switches."""
+    """Claude accounts, full-size: arrows pick, Enter switches.
+
+    Grok, Codex, and Antigravity rows are watch-only, so they stay off this list.
+    """
+
+    def _listed_accounts(self, snap: AccountsSnapshot) -> tuple:
+        return tuple(acc for acc in snap.accounts if not acc.watched_only)
 
     BINDINGS = [
         # priority: outranks the focused ListView's own (hidden) enter binding
@@ -374,11 +396,15 @@ class WatchScreen(AccountListScreen):
         return True
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self,
+        accounts: tuple,
+        first_build: bool,
+        previous: int | None,
+        active: str | None,
     ) -> int | None:
         if not self._selecting:
             return None  # monitor mode: no cursor at all
-        return super()._index_after_build(snap, first_build, previous)
+        return super()._index_after_build(accounts, first_build, previous, active)
 
     def _set_selecting(self, on: bool) -> None:
         self._selecting = on
@@ -386,8 +412,9 @@ class WatchScreen(AccountListScreen):
         title = self.query_one("#list-title", Static)
         if on:
             snap = self.app.snapshot
-            if snap is not None and snap.accounts:
-                listview.index = self._active_index(snap)
+            listed = self._listed_accounts(snap) if snap is not None else ()
+            if listed:
+                listview.index = self._active_index(listed, snap.active_number)
             listview.focus()
             title.update(self._SELECT_TITLE)
         else:
@@ -404,6 +431,14 @@ class WatchScreen(AccountListScreen):
             return  # e.g. a stray click while just watching
         item = event.item
         if isinstance(item, AccountItem):
+            acc = self._account(item.number)
+            if acc is not None and acc.watched_only:
+                self.app.notify(
+                    "Usage only. Switching still moves Claude and saved Codex accounts.",
+                    title="Watch",
+                    severity="warning",
+                )
+                return
             self.app.do_switch(item.number)
             self._set_selecting(False)  # stay here, keep watching
 

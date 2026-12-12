@@ -73,6 +73,7 @@ def usage_bar(
     *,
     stale: bool = False,
     threshold: float | None = None,
+    unknown_label: str = "usage unknown",
     palette: Palette = Palette.DARK,
 ) -> Text:
     """One full bar line: ``5h ━━━━╸────┃──  47%  resets 2h 13m · 20:39``."""
@@ -80,7 +81,7 @@ def usage_bar(
     text.append(f"{label} ", style=palette.muted)
     text.append(bar_cells(pct, width, stale=stale, threshold=threshold, palette=palette))
     if pct is None:
-        text.append("  usage unknown", style=palette.muted)
+        text.append(f"  {unknown_label}", style=palette.muted)
     else:
         color = palette.severity(pct)
         text.append(f" {pct:3.0f}%", style=f"{color} dim" if stale else color)
@@ -102,15 +103,26 @@ def _reset_parts(window: dict, now: float) -> tuple[str | None, str | None]:
     return reset, f"{reset} · {clock}" if clock else reset
 
 
+def _window_label(window: dict, default: str) -> str:
+    """Row label. A peer window can name itself (``Gemini 5h``)."""
+    name = window.get("name")
+    if isinstance(name, str) and name:
+        return name
+    return default
+
+
 def _pace_suffix(window: dict, fetched_at: float | None) -> str:
     """"(ahead of pace)" when a weekly window is meaningfully ahead, else ""."""
+    # ``pace: False`` marks a window that is not a week (a 5-hour or monthly bar).
+    if window.get("pace") is False:
+        return ""
     result = pace.compute_pace(window, fetched_at=fetched_at)
     return "(ahead of pace)" if result and result.ahead else ""
 
 
 def usage_rows(
     last_good: dict | None, now: float, fetched_at: float | None = None
-) -> list[tuple[str, float, str, str]]:
+) -> list[tuple[str, float | None, str, str]]:
     """(label, pct, suffix, suffix_full) rows mirroring the CLI's
     ``_format_usage_lines``.
 
@@ -125,7 +137,7 @@ def usage_rows(
     """
     if not isinstance(last_good, dict):
         return []
-    rows: list[tuple[str, float, str, str]] = []
+    rows: list[tuple[str, float | None, str, str]] = []
     spend = last_good.get("spend")
     if spend:
         amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
@@ -133,31 +145,57 @@ def usage_rows(
         suffix = f"{reset}  {amounts}" if reset else amounts
         suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
         rows.append(("$$", float(spend["pct"]), suffix, suffix_full))
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+    for key, default in (("five_hour", "5h"), ("seven_day", "7d")):
         window = last_good.get(key)
-        if window:
+        if isinstance(window, dict) and (
+            isinstance(window.get("pct"), (int, float)) or window.get("resets_at")
+        ):
+            label = _window_label(window, default)
             reset, reset_full = _reset_parts(window, now)
             suffix, suffix_full = reset or "", reset_full or ""
-            if key == "seven_day":
+            pct = window.get("pct")
+            pct_f = float(pct) if isinstance(pct, (int, float)) else None
+            if key == "seven_day" and pct_f is not None and window.get("pace") is not False:
                 marker = _pace_suffix(window, fetched_at)
                 if marker:
                     suffix = f"{suffix}  {marker}" if suffix else marker
                     suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
-            rows.append((label, float(window["pct"]), suffix, suffix_full))
+            rows.append((label, pct_f, suffix, suffix_full))
     for window in last_good.get("scoped") or []:
-        pct = float(window["pct"])
+        raw_pct = window.get("pct")
+        pct = float(raw_pct) if isinstance(raw_pct, (int, float)) else None
         suffix, suffix_full = _reset_parts(window, now)
         suffix, suffix_full = suffix or "", suffix_full or ""
-        if pct >= 100:
+        if pct is not None and pct >= 100:
             suffix = f"{suffix}  (!)" if suffix else "(!)"
             suffix_full = f"{suffix_full}  (!)" if suffix_full else "(!)"
-        else:
+        elif pct is not None:
             marker = _pace_suffix(window, fetched_at)
             if marker:
                 suffix = f"{suffix}  {marker}" if suffix else marker
                 suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
         rows.append((window["name"], pct, suffix, suffix_full))
     return rows
+
+
+def _window_notes(last_good: dict | None) -> dict[str, str]:
+    """Optional per-row note for windows whose percentage is absent (e.g. team-managed)."""
+    if not isinstance(last_good, dict):
+        return {}
+    notes: dict[str, str] = {}
+    for key, default in (("five_hour", "5h"), ("seven_day", "7d")):
+        window = last_good.get(key)
+        if isinstance(window, dict) and isinstance(window.get("note"), str) and window["note"]:
+            notes[_window_label(window, default)] = window["note"]
+    for window in last_good.get("scoped") or []:
+        if (
+            isinstance(window, dict)
+            and isinstance(window.get("name"), str)
+            and isinstance(window.get("note"), str)
+            and window["note"]
+        ):
+            notes[window["name"]] = window["note"]
+    return notes
 
 
 def account_card_text(
@@ -216,6 +254,7 @@ def account_card_text(
         return text
 
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+    notes = _window_notes(acc.usage.last_good)
     label_width = max(len(label) for label, _pct, _suffix, _full in rows)
     bar_width = max(12, min(30, width - 42 - label_width))
     # everything on a row except the suffix: indent, label, bar, " NNN%", gap
@@ -234,6 +273,7 @@ def account_card_text(
                 bar_width,
                 stale=stale,
                 threshold=threshold,
+                unknown_label=notes.get(label, "usage unknown"),
                 palette=palette,
             )
         )
@@ -272,11 +312,22 @@ def mini_account_text(
     fetched_at = acc.usage.fetched_at
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     parts = 0
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+    for key, default in (("five_hour", "5h"), ("seven_day", "7d")):
         window = last_good.get(key) if isinstance(last_good, dict) else None
-        if not window:
+        if not isinstance(window, dict):
             continue
-        pct = float(window["pct"])
+        label = _window_label(window, default)
+        raw_pct = window.get("pct")
+        if not isinstance(raw_pct, (int, float)):
+            if not window.get("resets_at"):
+                continue
+            if parts:
+                text.append(" · ", style=palette.track)
+            text.append(f"{label} ", style=palette.muted)
+            text.append(str(window.get("note") or "—"), style=palette.muted)
+            parts += 1
+            continue
+        pct = float(raw_pct)
         if parts:
             text.append(" · ", style=palette.track)
         color = palette.severity(pct)
@@ -286,7 +337,7 @@ def mini_account_text(
             reset = data.reset_text(window, now)
             if reset:
                 text.append(f" ({reset})", style=palette.muted)
-        elif key == "seven_day":
+        elif key == "seven_day" and window.get("pace") is not False:
             result = pace.compute_pace(window, fetched_at=fetched_at)
             if result and result.ahead:
                 text.append(" (ahead)", style=palette.sev_warn)
@@ -294,7 +345,7 @@ def mini_account_text(
     maxed = [
         w["name"]
         for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100
+        if isinstance(w.get("pct"), (int, float)) and float(w["pct"]) >= 100
     ]
     for name in maxed:
         if parts:

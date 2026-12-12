@@ -18,6 +18,8 @@ from __future__ import annotations
 import threading
 from dataclasses import replace
 
+from claude_swap.codex_accounts import open_store
+from claude_swap.codex_ui import append_codex_snapshots
 from claude_swap.json_output import USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -44,6 +46,14 @@ class SnapshotSource:
         """Blocking snapshot pass; call from a thread worker."""
         fetch: set[str] | None = set() if store_only else None
         snap = self.switcher.accounts_snapshot(fetch=fetch)
+        backup = getattr(self.switcher, "backup_dir", None)
+        if backup is not None:
+            snap = replace(
+                snap,
+                accounts=append_codex_snapshots(
+                    snap.accounts, open_store(backup), fetch=not store_only
+                ),
+            )
         with self._lock:
             snap = self._reconcile(snap)
             self._last = snap
