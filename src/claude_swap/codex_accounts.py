@@ -240,7 +240,10 @@ class CodexStore:
                 row for row in sequence["slots"] if row.get("number") != slot.number
             ]
             self._write_sequence_unlocked(sequence)
-            shutil.rmtree(slot.auth_path.parent, ignore_errors=True)
+            # Loud: a failed delete would leave a saved credential on disk
+            # after the roster says it is gone.
+            if slot.auth_path.parent.exists():
+                shutil.rmtree(slot.auth_path.parent)
             self._drop_usage_unlocked(slot.key)
             state = self._read_state_unlocked()
             if state.get("selected") == slot.key:

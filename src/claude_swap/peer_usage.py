@@ -683,7 +683,12 @@ def _load_codex(
     tokens = tokens if isinstance(tokens, dict) else {}
     token = _str(tokens.get("access_token"))
     account_id = _str(tokens.get("account_id")) or str(path)
-    if data.get("auth_mode") != "chatgpt" or not token:
+    # Older Codex builds write no ``auth_mode``; a file with tokens and no
+    # API key is a ChatGPT login there (same rule as codex_accounts.identify).
+    chatgpt = data.get("auth_mode") == "chatgpt" or (
+        "auth_mode" not in data and bool(tokens) and not data.get("OPENAI_API_KEY")
+    )
+    if not chatgpt or not token:
         if data.get("OPENAI_API_KEY"):
             return [
                 _Loaded(

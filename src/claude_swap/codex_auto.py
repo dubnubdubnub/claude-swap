@@ -95,13 +95,14 @@ def measure_auth_file(path, now: float) -> Measurement:
 def combine_outcomes(first: TickOutcome, second: TickOutcome) -> TickOutcome:
     """One exit for a Claude tick and a Codex tick.
 
-    A switch wins, then an error, then a blocked switch, then no action.
+    An error wins (a switch on one side must not hide a failure on the
+    other), then a switch, then a blocked switch, then no action.
     """
     pair = (first, second)
-    if TickOutcome.SWITCHED in pair:
-        return TickOutcome.SWITCHED
     if TickOutcome.ERROR in pair:
         return TickOutcome.ERROR
+    if TickOutcome.SWITCHED in pair:
+        return TickOutcome.SWITCHED
     if TickOutcome.BLOCKED in pair:
         return TickOutcome.BLOCKED
     return TickOutcome.NO_ACTION
@@ -176,14 +177,8 @@ class CodexAutoEngine:
         if current is None:
             return self._install_when_logged_out(slots, usages)
 
-        if current.disabled:
-            self._emit(
-                "no-switch",
-                f"codex no switch: slot {current.number} is disabled",
-                reason="active-disabled",
-                detail="cswap codex enable puts it back in rotation",
-            )
-            return TickOutcome.NO_ACTION
+        # A disabled live slot is still watched, as Claude does: disabled only
+        # keeps it from being picked, so auto still moves off it at the limit.
         if current.auth_mode != "chatgpt" and not self.settings.include_api_key_accounts:
             self._emit(
                 "no-switch",
@@ -225,6 +220,20 @@ class CodexAutoEngine:
             return TickOutcome.NO_ACTION
 
         target = self._select(trigger, current, slots, usages, active_headroom)
+        if target is None and not self._truly_exhausted(current, slots, usages):
+            # Same split as Claude: a candidate that only failed the
+            # hysteresis gate, or whose usage is unknown, is not "exhausted".
+            self._emit(
+                "no-switch",
+                "codex no switch: no saved account is below the threshold and "
+                "better than the active one by the hysteresis margin",
+                reason="no-qualifying-candidate",
+                detail=(
+                    f"threshold {pct_label(self.settings.threshold)}%, "
+                    f"hysteresis {pct_label(self.settings.hysteresis_pct)}%"
+                ),
+            )
+            return TickOutcome.BLOCKED
         if target is None:
             self._emit(
                 "all-exhausted",
@@ -360,6 +369,24 @@ class CodexAutoEngine:
         if 100.0 - active_headroom < settings.threshold:
             return current
         return None
+
+    def _truly_exhausted(
+        self,
+        current: CodexSlot,
+        slots: list[CodexSlot],
+        usages: dict[int, dict | None],
+    ) -> bool:
+        """Every rotation candidate has a known reading at its limit."""
+        for slot in slots:
+            if slot.number == current.number or slot.disabled:
+                continue
+            if slot.auth_mode != "chatgpt" and not self.settings.include_api_key_accounts:
+                continue
+            usage = usages.get(slot.number)
+            headroom = oauth.account_headroom(usage) if usage else None
+            if headroom is None or headroom > 0:
+                return False
+        return True
 
     def _switch(
         self,
