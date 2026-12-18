@@ -36,6 +36,11 @@ How this module copes:
   its own slot and re-applies the selected one.
 - ``codex logout`` revokes the refresh token at the server. Nothing here
   invokes it.
+- Modern Codex (0.174+) routes interactive sessions through a shared
+  ``codex app-server --managed-daemon`` on ``<CODEX_HOME>``. That daemon
+  keeps the previous login in memory until restarted, so after swapping the
+  live file cswap restarts the running managed daemon for ``live_home``
+  (outside the auth locks) and tracks stale daemons in ``live_state.json``.
 """
 
 from __future__ import annotations
@@ -74,6 +79,8 @@ REFRESH_WINDOW_S = 10 * 60
 # last_refresh (TOKEN_REFRESH_INTERVAL).
 _SCHEDULED_REFRESH_S = 8 * 24 * 3600
 _CODEX_LOCK_TIMEOUT_S = 5.0
+_DAEMON_RESTART_TIMEOUT_S = 30.0
+_DAEMON_CLOCK_SKEW_S = 1.0
 
 
 class CodexAccountError(ClaudeSwitchError):
@@ -153,15 +160,50 @@ class ProcessScan:
         return sum(1 for proc in self.processes if not proc.uses_live)
 
 
+@dataclass(frozen=True)
+class CodexDaemonInfo:
+    """Running managed ``codex app-server`` daemon for one ``CODEX_HOME``."""
+
+    pid: int
+    started_at: float | None = None
+
+
+@dataclass(frozen=True)
+class DaemonRestartResult:
+    """Outcome of syncing the managed ``codex app-server`` daemon.
+
+    ``status`` is one of ``not-running``, ``current``, ``restarted``, or
+    ``failed``.
+    """
+
+    status: str
+    previous_pid: int | None = None
+    pid: int | None = None
+    started_at: float | None = None
+    detail: str = ""
+
+
 LiveUsers = Callable[[], int]
+InspectDaemon = Callable[[Path], CodexDaemonInfo | None]
+RestartDaemon = Callable[[Path], DaemonRestartResult]
 
 
 class CodexStore:
     """Roster of Codex logins plus the live ``auth.json`` they swap into."""
 
-    def __init__(self, root: Path, auth_path: Path):
+    def __init__(
+        self,
+        root: Path,
+        auth_path: Path,
+        *,
+        inspect_daemon: InspectDaemon | None = None,
+        restart_daemon: RestartDaemon | None = None,
+    ):
         self.root = root
         self.auth_path = auth_path
+        self._inspect_daemon = inspect_daemon or inspect_codex_daemon
+        self._restart_daemon = restart_daemon or restart_codex_daemon
+        self.last_daemon_result: DaemonRestartResult | None = None
 
     @property
     def live_home(self) -> Path:
@@ -266,12 +308,15 @@ class CodexStore:
         Running Codex processes do not block this. It refuses when the live
         file holds a login that is not saved (that write would discard it),
         when capturing the live file hits a freshness conflict, and while a
-        process on the live home may have a refresh in flight.
+        process on the live home may have a refresh in flight. After releasing
+        locks, any running managed ``app-server`` daemon on ``live_home`` is
+        restarted so new sessions load the new login immediately.
         """
         with self._lock():
             slot = self._resolve_unlocked(target)
-            self._install_unlocked(slot, live_users=live_users)
-            return slot
+            changed = self._install_unlocked(slot, live_users=live_users)
+        self.sync_daemon(force=changed)
+        return slot
 
     def rotate(self, *, live_users: LiveUsers) -> CodexSlot:
         """Switch to the next slot that is allowed into rotation."""
@@ -289,8 +334,82 @@ class CodexStore:
                     raise CodexAccountError(
                         f"slot {current.number} is the only Codex account in rotation"
                     )
-            self._install_unlocked(chosen, live_users=live_users)
-            return chosen
+            changed = self._install_unlocked(chosen, live_users=live_users)
+        self.sync_daemon(force=changed)
+        return chosen
+
+    def stale_daemon(self) -> CodexDaemonInfo | None:
+        """Return the running managed daemon if it predates the active switch."""
+        if not self.sequence_path.exists():
+            return None
+        daemon = self._inspect_daemon(self.live_home)
+        if daemon is None:
+            return None
+        with self._lock():
+            state = self._read_state_unlocked()
+        return daemon if _daemon_is_stale(daemon, state) else None
+
+    def sync_daemon(self, *, force: bool = False) -> DaemonRestartResult:
+        """Restart the managed ``app-server`` daemon if it holds an old login.
+
+        Always runs outside ``_codex_lock`` and ``_lock`` so the restarted
+        daemon can read ``auth.json`` without deadlocking and roster reads
+        stay responsive during graceful drain.
+        """
+        daemon = self._inspect_daemon(self.live_home)
+        if daemon is None:
+            if self.sequence_path.exists():
+                with self._lock():
+                    state = self._read_state_unlocked()
+                    if state.get("daemonNeedsRestart"):
+                        state["daemonNeedsRestart"] = False
+                        state.pop("daemonStalePid", None)
+                        self._write_state_unlocked(state)
+            result = DaemonRestartResult("not-running")
+            self.last_daemon_result = result
+            return result
+
+        with self._lock():
+            state = self._read_state_unlocked() if self.sequence_path.exists() else {}
+            before_at = state.get("at")
+            if not force and not _daemon_is_stale(daemon, state):
+                if state.get("daemonNeedsRestart"):
+                    state["daemonNeedsRestart"] = False
+                    state["daemonSyncedPid"] = daemon.pid
+                    if daemon.started_at is not None:
+                        state["daemonSyncedAt"] = daemon.started_at
+                    state.pop("daemonStalePid", None)
+                    self._write_state_unlocked(state)
+                result = DaemonRestartResult(
+                    "current", pid=daemon.pid, started_at=daemon.started_at
+                )
+                self.last_daemon_result = result
+                return result
+
+        result = self._restart_daemon(self.live_home)
+        if self.sequence_path.exists():
+            with self._lock():
+                current_state = self._read_state_unlocked()
+                # Only update daemon-sync flags if no concurrent switch moved `at`.
+                if current_state.get("at") == before_at:
+                    if result.status == "restarted":
+                        current_state["daemonNeedsRestart"] = False
+                        current_state.pop("daemonStalePid", None)
+                        if result.pid is not None:
+                            current_state["daemonSyncedPid"] = result.pid
+                        if result.started_at is not None:
+                            current_state["daemonSyncedAt"] = result.started_at
+                    elif result.status == "not-running":
+                        current_state["daemonNeedsRestart"] = False
+                        current_state.pop("daemonStalePid", None)
+                    elif result.status == "failed":
+                        current_state["daemonNeedsRestart"] = True
+                        current_state["daemonStalePid"] = (
+                            result.previous_pid if result.previous_pid is not None else daemon.pid
+                        )
+                    self._write_state_unlocked(current_state)
+        self.last_daemon_result = result
+        return result
 
     def stash_live(self) -> CodexSlot | None:
         """Capture the live file onto its slot, if the login is one we saved.
@@ -644,7 +763,7 @@ class CodexStore:
             self._write_secret(path, raw)
         return path
 
-    def _install_unlocked(self, slot: CodexSlot, *, live_users: LiveUsers) -> None:
+    def _install_unlocked(self, slot: CodexSlot, *, live_users: LiveUsers) -> bool:
         if not slot.auth_path.is_file():
             raise CodexAccountError(
                 f"slot {slot.number} has no saved auth file. Run `cswap codex add` "
@@ -681,6 +800,18 @@ class CodexStore:
                     )
                 self._capture_unlocked(owner, identity, live)
             raw = slot.auth_path.read_bytes()
+            if live == raw:
+                state = self._read_state_unlocked()
+                if state.get("selected") != slot.key:
+                    self._write_state_unlocked(
+                        {
+                            "selected": slot.key,
+                            "selectedNumber": slot.number,
+                            "previous": None,
+                            "at": time.time(),
+                        }
+                    )
+                return False
             # Intent first: if the live write below never happens, reconcile
             # sees the previous login with this selection and finishes it.
             self._write_state_unlocked(
@@ -689,11 +820,11 @@ class CodexStore:
                     "selectedNumber": slot.number,
                     "previous": owner.key if owner and owner.number != slot.number else None,
                     "at": time.time(),
+                    "daemonNeedsRestart": True,
                 }
             )
-            if live == raw:
-                return
             self._write_secret(self.auth_path, raw, follow_symlink=True)
+            return True
 
     def _reconcile_unlocked(self, *, dry_run: bool) -> ReconcileResult:
         state = self._read_state_unlocked()
@@ -754,6 +885,15 @@ class CodexStore:
             target = selected.auth_path.read_bytes()
             # The file we read under the lock is the one we captured; nothing
             # newer can have landed since (Codex commits need auth.lock).
+            self._write_state_unlocked(
+                {
+                    "selected": selected.key,
+                    "selectedNumber": selected.number,
+                    "previous": owner.key,
+                    "at": time.time(),
+                    "daemonNeedsRestart": True,
+                }
+            )
             self._write_secret(self.auth_path, target, follow_symlink=True)
         return ReconcileResult("reapplied", selected=selected, captured=owner, capture=capture)
 
@@ -1217,6 +1357,214 @@ def find_codex() -> str:
     if not binary:
         raise CodexAccountError("codex was not found on PATH")
     return binary
+
+
+def find_codex_for_home(live_home: Path) -> str | None:
+    """Locate a ``codex`` executable for ``live_home``, even under launchd's PATH."""
+    binary = shutil.which("codex")
+    if binary:
+        return binary
+    candidates = (
+        live_home / "packages" / "standalone" / "current" / "bin" / "codex",
+        live_home / "packages" / "app-server-daemon" / "current" / "bin" / "codex",
+        Path.home() / ".local" / "bin" / "codex",
+    )
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def _daemon_pid_files(live_home: Path) -> tuple[Path, ...]:
+    daemon_dir = live_home / "app-server-daemon"
+    return (
+        daemon_dir / "daemon.pid",
+        daemon_dir / "app-server.pid",
+    )
+
+
+def _read_daemon_pid_record(path: Path) -> CodexDaemonInfo | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        _logger.warning("Codex daemon pid file %s is unreadable (%s)", path, type(error).__name__)
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    started_at: float | None = None
+    identity = data.get("processIdentity")
+    if isinstance(identity, dict):
+        secs = _number(identity.get("startSeconds"))
+        if secs is not None:
+            micros = _number(identity.get("startMicroseconds")) or 0.0
+            started_at = secs + micros / 1_000_000.0
+    return CodexDaemonInfo(pid=pid, started_at=started_at)
+
+
+def _pid_is_alive(
+    pid: int,
+    *,
+    list_processes: Callable[[], list[tuple[int, str]] | None] | None = None,
+) -> bool:
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    lister = list_processes or _list_codex_processes
+    listed = lister()
+    if listed is not None:
+        return any(proc_pid == pid for proc_pid, _name in listed)
+    return sys.platform != "win32"
+
+
+def inspect_codex_daemon(
+    live_home: Path,
+    *,
+    list_processes: Callable[[], list[tuple[int, str]] | None] | None = None,
+    pid_alive: Callable[[int], bool] | None = None,
+) -> CodexDaemonInfo | None:
+    """Return the live managed ``app-server`` daemon for ``live_home``, or None."""
+    for path in _daemon_pid_files(live_home):
+        info = _read_daemon_pid_record(path)
+        if info is None:
+            continue
+        alive = (
+            pid_alive(info.pid)
+            if pid_alive is not None
+            else _pid_is_alive(info.pid, list_processes=list_processes)
+        )
+        if alive:
+            return info
+    return None
+
+
+def codex_daemon_pids(live_home: Path) -> set[int]:
+    """PIDs belonging to ``live_home``'s managed daemon and updater helper."""
+    daemon_dir = live_home / "app-server-daemon"
+    pids: set[int] = set()
+    for name in (
+        "daemon.pid",
+        "app-server.pid",
+        "daemon-updater.pid",
+        "app-server-updater.pid",
+    ):
+        info = _read_daemon_pid_record(daemon_dir / name)
+        if info is not None:
+            pids.add(info.pid)
+    return pids
+
+
+def _daemon_is_stale(daemon: CodexDaemonInfo, state: dict) -> bool:
+    """True when ``daemon`` still holds credentials from before ``state``."""
+    synced_pid = state.get("daemonSyncedPid")
+    synced_at = _number(state.get("daemonSyncedAt"))
+    if isinstance(synced_pid, int) and not isinstance(synced_pid, bool) and daemon.pid == synced_pid:
+        if synced_at is None or daemon.started_at is None or abs(daemon.started_at - synced_at) <= 0.01:
+            return False
+
+    switched_at = _number(state.get("at"))
+    needs_restart = state.get("daemonNeedsRestart") is True
+    stale_pid = state.get("daemonStalePid")
+
+    if daemon.started_at is not None and switched_at is not None:
+        if daemon.started_at > switched_at + _DAEMON_CLOCK_SKEW_S:
+            return False
+        if daemon.started_at < switched_at - _DAEMON_CLOCK_SKEW_S:
+            return needs_restart or state.get("previous") is not None
+        return needs_restart
+
+    if not needs_restart:
+        return False
+    if isinstance(stale_pid, int) and not isinstance(stale_pid, bool) and daemon.pid != stale_pid:
+        return False
+    return True
+
+
+def restart_codex_daemon(
+    live_home: Path,
+    *,
+    inspect: InspectDaemon | None = None,
+    find_binary: Callable[[Path], str | None] | None = None,
+    run: Callable[..., subprocess.CompletedProcess] | None = None,
+    timeout: float = _DAEMON_RESTART_TIMEOUT_S,
+) -> DaemonRestartResult:
+    """Restart the running managed ``codex app-server`` daemon for ``live_home``.
+
+    Does nothing when no managed daemon is running (never starts a new one).
+    Uses ``codex app-server daemon restart`` with ``CODEX_HOME=live_home`` so
+    Codex performs its own graceful restart drain and reloads ``auth.json``.
+    """
+    inspector = inspect or inspect_codex_daemon
+    before = inspector(live_home)
+    if before is None:
+        return DaemonRestartResult("not-running")
+    finder = find_binary or find_codex_for_home
+    binary = finder(live_home)
+    if not binary:
+        return DaemonRestartResult(
+            "failed",
+            previous_pid=before.pid,
+            detail="codex was not found on PATH",
+        )
+    runner = run or subprocess.run
+    env = dict(os.environ)
+    env["CODEX_HOME"] = str(live_home)
+    try:
+        completed = runner(
+            [binary, "app-server", "daemon", "restart"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return DaemonRestartResult(
+            "failed",
+            previous_pid=before.pid,
+            detail=f"`codex app-server daemon restart` timed out after {int(timeout)}s",
+        )
+    except OSError as error:
+        return DaemonRestartResult(
+            "failed",
+            previous_pid=before.pid,
+            detail=str(error),
+        )
+    if completed.returncode != 0:
+        detail = _last_line(completed.stderr) or _last_line(completed.stdout) or (
+            f"exited {completed.returncode}"
+        )
+        return DaemonRestartResult(
+            "failed",
+            previous_pid=before.pid,
+            detail=detail,
+        )
+    after = inspector(live_home)
+    return DaemonRestartResult(
+        "restarted",
+        previous_pid=before.pid,
+        pid=after.pid if after is not None else None,
+        started_at=after.started_at if after is not None else None,
+    )
+
+
+def _last_line(text: object) -> str:
+    if not isinstance(text, str):
+        return ""
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
 
 
 def _jwt_payload(token: object) -> dict:

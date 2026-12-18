@@ -919,11 +919,13 @@ def run(switcher) -> int:
             def cb(_sender):
                 slot = codex_slot_number(str(num))
                 if slot is not None:
-                    if self._guard(lambda: switch_codex_slot(self._codex_store(), slot)):
+                    outcome: list[dict] = []
+                    if self._guard(lambda: outcome.append(switch_codex_slot(self._codex_store(), slot))):
+                        note = (outcome[0].get("note") or "").strip() if outcome else ""
                         rumps.notification(
                             "claude-swap",
                             "Codex account switched",
-                            "Restart Codex to use the new login.",
+                            note or "Restart Codex to use the new login.",
                         )
                         self.refresh_async()
                     return

@@ -17,6 +17,8 @@ from claude_swap.codex_accounts import (
     CodexAccountError,
     CodexSlot,
     CodexStore,
+    DaemonRestartResult,
+    codex_daemon_pids,
     find_codex,
     open_store,
     scan_codex_processes,
@@ -133,16 +135,7 @@ def _dispatch(store: CodexStore, args: argparse.Namespace) -> None:
             else store.switch_to(args.target, live_users=store.live_users)
         )
         print(f"{accent('Codex login')} is slot {slot.number} ({_label(slot)})")
-        users = store.live_users()
-        if users:
-            print(yellowed(
-                f"{users} Codex process(es) use {store.live_home} and keep the "
-                "previous login in memory. At their next token refresh Codex "
-                "refuses (\"signed in to another account\"); restart them, "
-                "including the Codex app, to use this login."
-            ))
-        else:
-            print(dimmed("New Codex sessions use it."))
+        _print_post_switch_status(store)
         return
     if action == "remove":
         slot = store.remove(args.target)
@@ -227,6 +220,14 @@ def _status(store: CodexStore) -> None:
     if current is not None:
         print(f"Live Codex login is slot {current.number} ({_label(current)})")
         print(dimmed(procs))
+        stale = store.stale_daemon()
+        if stale is not None:
+            print(yellowed(
+                f"Codex app-server daemon (PID {stale.pid}) started before the "
+                "last switch and still holds the previous login. Run "
+                f"`cswap codex switch {current.number}` or "
+                "`codex app-server daemon restart`."
+            ))
         return
     if store.auth_path.is_file():
         print(
@@ -336,9 +337,55 @@ def _run(store: CodexStore, codex_args: list[str]) -> None:
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+def _print_post_switch_status(store: CodexStore) -> None:
+    daemon = store.last_daemon_result
+    if daemon is not None and daemon.status == "restarted":
+        print(dimmed(
+            f"Restarted Codex app-server daemon ({_daemon_pid_label(daemon)}). "
+            "New Codex sessions use this login."
+        ))
+        scan = scan_codex_processes(store.live_home)
+        daemon_pids = codex_daemon_pids(store.live_home)
+        others = sum(
+            1 for proc in scan.processes if proc.uses_live and proc.pid not in daemon_pids
+        )
+        if others:
+            print(dimmed(
+                f"{others} other Codex process(es) on {store.live_home} may "
+                "need a restart if they do not use the managed daemon."
+            ))
+        return
+    if daemon is not None and daemon.status == "failed":
+        print(yellowed(
+            f"Warning: failed to restart Codex app-server daemon ({daemon.detail}). "
+            "Run `codex app-server daemon restart` so new Codex sessions pick up this login."
+        ))
+        return
+    users = store.live_users()
+    if users:
+        print(yellowed(
+            f"{users} Codex process(es) use {store.live_home} and keep the "
+            "previous login in memory. At their next token refresh Codex "
+            "refuses (\"signed in to another account\"); restart them, "
+            "including the Codex app, to use this login."
+        ))
+    else:
+        print(dimmed("New Codex sessions use it."))
+
+
+def _daemon_pid_label(daemon: DaemonRestartResult) -> str:
+    if daemon.previous_pid is not None and daemon.pid is not None:
+        return f"PID {daemon.previous_pid} -> {daemon.pid}"
+    if daemon.previous_pid is not None:
+        return f"PID {daemon.previous_pid}"
+    if daemon.pid is not None:
+        return f"PID {daemon.pid}"
+    return "restarted"
+
+
 def _print_event(event) -> None:
     line = event.human()
-    if event.kind == "switch":
+    if event.kind in ("switch", "daemon-restarted"):
         line = accent(line)
     elif event.kind == "error":
         line = yellowed(line)

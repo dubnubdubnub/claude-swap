@@ -31,6 +31,7 @@ from claude_swap.codex_accounts import (
     CodexSlot,
     CodexStaleCredential,
     CodexStore,
+    DaemonRestartResult,
     live_home_users,
 )
 from claude_swap.json_output import SCHEMA_VERSION
@@ -418,18 +419,34 @@ class CodexAutoEngine:
             return TickOutcome.BLOCKED
         self._record_switch(now)
         users = self._live_users()
-        tail = (
-            f"; {users} Codex process(es) on the live home keep the old login "
-            "until their next token refresh, then ask to sign in: restart them"
-            if users
-            else ""
-        )
+        daemon = self.store.last_daemon_result
+        extra: dict[str, object] = {}
+        if daemon is not None and daemon.status == "restarted":
+            extra["daemonRestarted"] = True
+            if daemon.pid is not None:
+                extra["daemonPid"] = daemon.pid
+            tail = f"; restarted app-server daemon ({_daemon_pid_label(daemon)})"
+        elif daemon is not None and daemon.status == "failed":
+            extra["daemonRestarted"] = False
+            extra["daemonRestartError"] = daemon.detail
+            tail = (
+                f"; WARNING: failed to restart app-server daemon ({daemon.detail}) "
+                "— run `codex app-server daemon restart`"
+            )
+        elif users:
+            tail = (
+                f"; {users} Codex process(es) on the live home keep the old login "
+                "until their next token refresh, then ask to sign in: restart them"
+            )
+        else:
+            tail = ""
         self._emit(
             "switch",
             f"codex switched slot {_num(current)} -> slot {target.number} "
             f"({target.email}) ({trigger}){tail}",
             trigger=trigger,
             liveHomeProcesses=users,
+            **extra,
             **{"from": source, "to": dest, "dryRun": False},
         )
         return TickOutcome.SWITCHED
@@ -458,6 +475,42 @@ class CodexAutoEngine:
                 action="adopted",
                 selected=_ref(result.selected),
                 dryRun=self.dry_run,
+            )
+        self._sync_daemon(force=(result.action == "reapplied"))
+
+    def _sync_daemon(self, *, force: bool) -> None:
+        if self.dry_run:
+            stale = (
+                self.store._inspect_daemon(self.store.live_home)
+                if force
+                else self.store.stale_daemon()
+            )
+            if stale is not None:
+                self._emit(
+                    "note",
+                    f"codex [dry-run] would restart stale app-server daemon (PID {stale.pid})",
+                    reason="stale-codex-daemon",
+                    daemonPid=stale.pid,
+                    dryRun=True,
+                )
+            return
+        daemon = self.store.sync_daemon(force=force)
+        if daemon.status == "restarted":
+            self._emit(
+                "daemon-restarted",
+                f"codex: restarted app-server daemon ({_daemon_pid_label(daemon)}) "
+                "to load active login",
+                previousPid=daemon.previous_pid,
+                pid=daemon.pid,
+            )
+        elif daemon.status == "failed":
+            self._emit(
+                "error",
+                f"codex error: failed to restart app-server daemon ({daemon.detail}); "
+                "run `codex app-server daemon restart`",
+                message=f"failed to restart app-server daemon: {daemon.detail}",
+                previousPid=daemon.previous_pid,
+                transient=True,
             )
 
     def _emit_poll(
@@ -586,6 +639,16 @@ def _ref(slot: CodexSlot) -> dict:
 
 def _num(slot: CodexSlot | None) -> str:
     return str(slot.number) if slot is not None else "(none)"
+
+
+def _daemon_pid_label(daemon: DaemonRestartResult) -> str:
+    if daemon.previous_pid is not None and daemon.pid is not None:
+        return f"PID {daemon.previous_pid} -> {daemon.pid}"
+    if daemon.previous_pid is not None:
+        return f"PID {daemon.previous_pid}"
+    if daemon.pid is not None:
+        return f"PID {daemon.pid}"
+    return "restarted"
 
 
 def _now_iso() -> str:

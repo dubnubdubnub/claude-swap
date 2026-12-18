@@ -634,8 +634,9 @@ Examples:
 
 Codex uses the same threshold, cooldown, and strategy. Save each login
 with `cswap codex add` (never `codex logout` — that revokes the token).
-Codex processes on other CODEX_HOMEs are ignored. Ones on the live home
-keep the old login until their next token refresh; restart them.
+Codex processes on other CODEX_HOMEs are ignored. When a managed Codex
+app-server daemon is running on the live home, cswap restarts it on switch
+so new sessions pick up the new login automatically.
 
 Defaults live in settings.json in the backup root; flags override them.
         """,

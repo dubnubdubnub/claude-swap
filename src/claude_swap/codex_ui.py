@@ -101,14 +101,32 @@ def omit_saved_codex_peers(peers: tuple, accounts: tuple) -> tuple:
 
 def switch_codex_slot(store: CodexStore, number: int) -> dict:
     slot = store.switch_to(str(number), live_users=store.live_users)
-    return {
+    daemon = store.last_daemon_result
+    if daemon is not None and daemon.status == "restarted":
+        note = " Restarted Codex daemon; new sessions use it."
+    elif daemon is not None and daemon.status == "failed":
+        note = (
+            f" Failed to restart Codex daemon ({daemon.detail}); "
+            "run `codex app-server daemon restart`."
+        )
+    else:
+        note = " Restart Codex to use it."
+    result: dict = {
         "switched": True,
         "to": {
             "email": slot.email,
             "number": codex_display_number(slot.number),
         },
-        "note": " Restart Codex to use it.",
+        "note": note,
     }
+    if daemon is not None:
+        result["daemon"] = {
+            "status": daemon.status,
+            "previousPid": daemon.previous_pid,
+            "pid": daemon.pid,
+            "detail": daemon.detail,
+        }
+    return result
 
 
 def set_codex_disabled(store: CodexStore, number: int, disabled: bool) -> None:
